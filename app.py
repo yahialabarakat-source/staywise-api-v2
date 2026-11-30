@@ -3,6 +3,7 @@ Reads an uploaded CSV in memory, forecasts monthly demand with Holt-Winters
 exponential smoothing, and returns JSON. Nothing is written to disk."""
 import json
 import os
+import time
 import warnings
 
 import numpy as np
@@ -84,7 +85,7 @@ def fit_hw(y):
                                     seasonal_periods=12, initialization_method="estimated").fit()
 
 
-def run(y, h):
+def run(y, h, backtest=True):
     n = len(y)
     if n < 24:
         raise UserError(f"At least 24 months of history are needed to learn the yearly pattern. This data has {n}.")
@@ -95,7 +96,7 @@ def run(y, h):
     half = 1.2816 * sigma * np.sqrt(k)  # approximate 80% range
     months = [str(y.index[-1] + int(i)) for i in k]
     acc = None
-    if n >= 30:  # hide the last 6 months, forecast them, compare with what happened
+    if backtest and n >= 30:  # hide the last 6 months, forecast them, compare with what happened
         test = y.iloc[-6:].values
         pred = np.clip(fit_hw(y.iloc[:-6]).forecast(6), 0, None)
         naive = y.iloc[-18:-12].values  # same month one year earlier
@@ -189,6 +190,7 @@ def adjust(entry, events, eff):
 
 @app.post("/api/forecast")
 def api_forecast():
+    t0 = time.time()
     f, p = request.files.get("file"), request.form
     if f is None:
         raise UserError("No file was received.")
@@ -213,10 +215,10 @@ def api_forecast():
         else:  # board types: months with no rows count as zero, on the same months as the total
             m, dropped = fill_months(d, v, index), None
             thin = thin_note(m)
-        out = {"demand": run(m, h), "revenue": None, "thin": thin}
+        out = {"demand": run(m, h, index is None), "revenue": None, "thin": thin}
         if rcol:
             d2, v2 = clean(sub, dcol, rcol)
-            out["revenue"] = run(monthly(d2, v2)[0] if index is None else fill_months(d2, v2, index), h)
+            out["revenue"] = run(monthly(d2, v2)[0] if index is None else fill_months(d2, v2, index), h, index is None)
         return out, dropped, len(d), m
 
     total, dropped, used, ym = series_for(df)
@@ -224,6 +226,9 @@ def api_forecast():
     if tcol:
         key = df[tcol].astype(str).str.strip()
         for name in key.value_counts().index[:8]:
+            if time.time() - t0 > 60:
+                skipped[name] = "Skipped to keep the server from timing out. Try again, or forecast fewer breakdowns."
+                continue
             try:
                 series[name] = series_for(df[key == name])[0]
             except UserError as e:
@@ -231,7 +236,10 @@ def api_forecast():
     boards, skipped_boards = {}, {}
     if bcol:
         key = df[bcol].astype(str).str.strip()
-        for name in [n for n in key.value_counts().index if n not in ("", "nan")][:8]:
+        for name in [n for n in key.value_counts().index if n not in ("", "nan")][:6]:
+            if time.time() - t0 > 60:
+                skipped_boards[name] = "Skipped to keep the server from timing out. Try again, or forecast fewer breakdowns."
+                continue
             try:
                 boards[name] = series_for(df[key == name], ym.index)[0]
             except UserError as e:
