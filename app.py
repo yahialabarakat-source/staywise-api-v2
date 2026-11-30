@@ -109,6 +109,22 @@ def run(y, h):
             "accuracy": acc}
 
 
+def fill_months(dates, vals, index):
+    """Monthly totals on a fixed list of months. A month with no rows counts as zero."""
+    return vals.groupby(dates.dt.to_period("M")).sum().reindex(index, fill_value=0.0)
+
+
+def thin_note(m):
+    mean, zeros = float(m.mean()), float((m == 0).mean())
+    spread = float(m.std() / mean) if mean > 0 else 0.0
+    if mean < 5:
+        raise UserError(f"Too few room nights to forecast (about {mean:.1f} a month).")
+    if mean < 100 or zeros > 0.25 or spread > 0.8:
+        return (f"Low volume or very uneven: about {mean:.0f} room nights a month, {zeros * 100:.0f}% of months with none, "
+                f"and large swings between months. Treat this forecast as rough, because it can fall to zero.")
+    return None
+
+
 LEVELS = ("up2", "up1", "flat", "down")
 
 
@@ -180,22 +196,27 @@ def api_forecast():
         df = pd.read_csv(f.stream, sep=None, engine="python", encoding="utf-8-sig")
     except Exception:
         raise UserError("The file could not be read as a CSV.")
-    dcol, vcol, rcol, tcol = (p.get(k, "") for k in ("date_col", "value_col", "revenue_col", "type_col"))
+    dcol, vcol, rcol, tcol, bcol = (p.get(k, "") for k in ("date_col", "value_col", "revenue_col", "type_col", "board_col"))
     h = min(max(p.get("horizon", type=int, default=6), 1), 12)
     if not dcol:
         raise UserError("Choose the date column.")
     events, assumed = read_events(p)
-    for c in (dcol, vcol, rcol, tcol):
+    for c in (dcol, vcol, rcol, tcol, bcol):
         if c and c not in df.columns:
             raise UserError(f"The column \u201c{c}\u201d was not found in the file.")
 
-    def series_for(sub):
+    def series_for(sub, index=None):
         d, v = clean(sub, dcol, vcol)
-        m, dropped = monthly(d, v)
-        out = {"demand": run(m, h), "revenue": None}
+        if index is None:
+            m, dropped = monthly(d, v)
+            thin = None
+        else:  # board types: months with no rows count as zero, on the same months as the total
+            m, dropped = fill_months(d, v, index), None
+            thin = thin_note(m)
+        out = {"demand": run(m, h), "revenue": None, "thin": thin}
         if rcol:
             d2, v2 = clean(sub, dcol, rcol)
-            out["revenue"] = run(monthly(d2, v2)[0], h)
+            out["revenue"] = run(monthly(d2, v2)[0] if index is None else fill_months(d2, v2, index), h)
         return out, dropped, len(d), m
 
     total, dropped, used, ym = series_for(df)
@@ -207,16 +228,26 @@ def api_forecast():
                 series[name] = series_for(df[key == name])[0]
             except UserError as e:
                 skipped[name] = str(e)
+    boards, skipped_boards = {}, {}
+    if bcol:
+        key = df[bcol].astype(str).str.strip()
+        for name in [n for n in key.value_counts().index if n not in ("", "nan")][:8]:
+            try:
+                boards[name] = series_for(df[key == name], ym.index)[0]
+            except UserError as e:
+                skipped_boards[name] = str(e)
+            except Exception:
+                skipped_boards[name] = "The model could not be fitted on this board type."
     eff = learn_effects(ym, events, assumed)
-    for entry in series.values():
+    for entry in list(series.values()) + list(boards.values()):
         adjust(entry, events, eff)
     fc_months = {r[0] for r in total["demand"]["forecast"]}
     applied = sum(e["month"] in fc_months for e in events)
     hist = total["demand"]["history"]
     meta = {"months": len(hist), "start": hist[0][0], "end": hist[-1][0], "rows_total": len(df),
             "rows_used": used, "dropped_partial_month": dropped, "horizon": h}
-    return jsonify(meta=meta, series=series, skipped=skipped, effects=eff, events_applied=applied)
-
+    return jsonify(meta=meta, series=series, skipped=skipped, boards=boards, skipped_boards=skipped_boards,
+                   effects=eff, events_applied=applied)
 
 if __name__ == "__main__":
     app.run(debug=True, port=5000)
