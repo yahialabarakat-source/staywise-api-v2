@@ -81,8 +81,10 @@ def fit_hw(y):
     with warnings.catch_warnings():
         warnings.simplefilter("ignore")
         mode = "mul" if (y > 0).all() else "add"
-        return ExponentialSmoothing(np.asarray(y, dtype=float), trend="add", damped_trend=True, seasonal=mode,
-                                    seasonal_periods=12, initialization_method="estimated").fit()
+        model = ExponentialSmoothing(np.asarray(y, dtype=float), trend="add", damped_trend=True, seasonal=mode,
+                                     seasonal_periods=12, initialization_method="estimated")
+        # The extra "brute force" starting search is slow on a small server. Keep it only for data with empty months.
+        return model.fit(use_brute=mode == "add")
 
 
 def run(y, h, backtest=True):
@@ -226,7 +228,7 @@ def api_forecast():
     if tcol:
         key = df[tcol].astype(str).str.strip()
         for name in key.value_counts().index[:8]:
-            if time.time() - t0 > 60:
+            if time.time() - t0 > 200:
                 skipped[name] = "Skipped to keep the server from timing out. Try again, or forecast fewer breakdowns."
                 continue
             try:
@@ -237,7 +239,7 @@ def api_forecast():
     if bcol:
         key = df[bcol].astype(str).str.strip()
         for name in [n for n in key.value_counts().index if n not in ("", "nan")][:6]:
-            if time.time() - t0 > 60:
+            if time.time() - t0 > 200:
                 skipped_boards[name] = "Skipped to keep the server from timing out. Try again, or forecast fewer breakdowns."
                 continue
             try:
